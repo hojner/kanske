@@ -1,3 +1,4 @@
+pub mod apply;
 pub mod exec;
 pub mod ipc_server;
 pub mod state;
@@ -12,17 +13,14 @@ use std::{env, fs, process};
 
 use kanske_lib::{
     AppResult,
-    applier::find_and_apply_profile,
     error::KanskeError,
     parser::config_parser::parse_file,
     paths::pid_file_path,
     wayland_interface::{WaylandState, connect},
 };
 use tracing::{debug, info, warn};
-use wayland_client::EventQueue;
 
-use crate::exec::run_exec_commands;
-use crate::state::{KanskeState, SerialChange};
+use crate::state::KanskeState;
 
 const DEFAULT_CONFIG: &str = include_str!("../default_config");
 
@@ -67,30 +65,19 @@ fn run() -> AppResult<()> {
         last_serial: None,
         reload_pending: false,
         current_profile: None,
-        pending_switch: None,
+        apply: None,
     };
     event_queue.roundtrip(&mut state)?;
     event_queue.roundtrip(&mut state)?;
 
     // Apply a matching profile immediately on startup (like kanshi does),
     // rather than waiting for the first hotplug event.
-    match find_and_apply_profile(&mut state.wayland, &state.queue_handle, &state.config) {
-        Ok((applied, _)) => {
-            info!("Initial profile applied");
-            if let Some(applied) = &applied {
-                run_exec_commands(&applied.execs);
-            }
-            event_queue.roundtrip(&mut state)?;
-            state.current_profile = applied.and_then(|p| p.name);
-            state.last_serial = state.wayland.serial;
-        }
+    match state.apply_matching_profile() {
+        Ok(()) => {}
         Err(KanskeError::NoSerial | KanskeError::ManagerNotAvailable) => {
             debug!("No outputs available yet, waiting for hotplug");
         }
-        Err(e) => {
-            warn!("Initial profile apply failed: {}", e);
-            state.last_serial = state.wayland.serial;
-        }
+        Err(e) => return Err(e),
     }
 
     let mut event_loop: EventLoop<KanskeState> =
@@ -104,7 +91,7 @@ fn run() -> AppResult<()> {
             WaylandSource::new(connection, event_queue),
             move |_event, queue, state| {
                 let count = queue.dispatch_pending(state)?;
-                if let Err(e) = apply_if_changed(state, queue) {
+                if let Err(e) = state.apply_if_changed() {
                     warn!("Fatal apply error, stopping: {}", e);
                     signal.stop();
                 }
@@ -178,48 +165,6 @@ fn config_path() -> AppResult<PathBuf> {
     };
 
     Ok(config_dir.join("kanske").join("config"))
-}
-
-fn apply_if_changed(state: &mut KanskeState, queue: &mut EventQueue<KanskeState>) -> AppResult<()> {
-    if state.wayland.serial == state.last_serial || state.wayland.serial.is_none() {
-        return Ok(());
-    }
-    let reload_pending = std::mem::take(&mut state.reload_pending);
-    let pending_switch = state.pending_switch.take();
-    let heads: Vec<_> = state.wayland.heads.iter().map(|h| h.head.clone()).collect();
-    match SerialChange::classify(
-        reload_pending,
-        pending_switch.as_ref().map(|p| p.heads.as_slice()),
-        &heads,
-    ) {
-        SerialChange::ManualSwitch => {
-            debug!(new_serial = ?state.wayland.serial, "Manual profile switch acknowledged by compositor");
-            state.last_serial = state.wayland.serial;
-            return Ok(());
-        }
-        SerialChange::Reload => info!("Config reloaded"),
-        SerialChange::Hotplug => info!("Display hotplug detected"),
-    }
-    debug!(previous_serial = ?state.last_serial, new_serial = ?state.wayland.serial, heads = state.wayland.heads.len());
-
-    match find_and_apply_profile(&mut state.wayland, &state.queue_handle, &state.config) {
-        Ok((applied, _)) => {
-            if let Some(applied) = &applied {
-                run_exec_commands(&applied.execs);
-            }
-            state.current_profile = applied.and_then(|p| p.name);
-        }
-        Err(e @ (KanskeError::ManagerNotAvailable | KanskeError::NoSerial)) => {
-            return Err(e);
-        }
-        Err(e) => {
-            warn!("Profile apply failed: {}", e);
-        }
-    }
-    queue.roundtrip(state)?;
-    state.last_serial = state.wayland.serial;
-
-    Ok(())
 }
 
 fn reload_config(state: &mut KanskeState) -> AppResult<()> {
