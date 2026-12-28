@@ -22,7 +22,7 @@ use tracing::{debug, info, warn};
 use wayland_client::EventQueue;
 
 use crate::exec::run_exec_commands;
-use crate::state::KanskeState;
+use crate::state::{KanskeState, SerialChange};
 
 const DEFAULT_CONFIG: &str = include_str!("../default_config");
 
@@ -67,7 +67,7 @@ fn run() -> AppResult<()> {
         last_serial: None,
         reload_pending: false,
         current_profile: None,
-        manual_switch_pending: false,
+        pending_switch: None,
     };
     event_queue.roundtrip(&mut state)?;
     event_queue.roundtrip(&mut state)?;
@@ -75,15 +75,12 @@ fn run() -> AppResult<()> {
     // Apply a matching profile immediately on startup (like kanshi does),
     // rather than waiting for the first hotplug event.
     match find_and_apply_profile(&mut state.wayland, &state.queue_handle, &state.config) {
-        Ok((applied, config_obj)) => {
+        Ok((applied, _)) => {
             info!("Initial profile applied");
             if let Some(applied) = &applied {
                 run_exec_commands(&applied.execs);
             }
             event_queue.roundtrip(&mut state)?;
-            if let Some(c) = config_obj {
-                c.destroy();
-            }
             state.current_profile = applied.and_then(|p| p.name);
             state.last_serial = state.wayland.serial;
         }
@@ -187,40 +184,39 @@ fn apply_if_changed(state: &mut KanskeState, queue: &mut EventQueue<KanskeState>
     if state.wayland.serial == state.last_serial || state.wayland.serial.is_none() {
         return Ok(());
     }
-    if std::mem::take(&mut state.manual_switch_pending) {
-        debug!(new_serial = ?state.wayland.serial, "Manual profile switch acknowledged by compositor");
-        state.last_serial = state.wayland.serial;
-        return Ok(());
+    let reload_pending = std::mem::take(&mut state.reload_pending);
+    let pending_switch = state.pending_switch.take();
+    let heads: Vec<_> = state.wayland.heads.iter().map(|h| h.head.clone()).collect();
+    match SerialChange::classify(
+        reload_pending,
+        pending_switch.as_ref().map(|p| p.heads.as_slice()),
+        &heads,
+    ) {
+        SerialChange::ManualSwitch => {
+            debug!(new_serial = ?state.wayland.serial, "Manual profile switch acknowledged by compositor");
+            state.last_serial = state.wayland.serial;
+            return Ok(());
+        }
+        SerialChange::Reload => info!("Config reloaded"),
+        SerialChange::Hotplug => info!("Display hotplug detected"),
     }
-    let reason = if std::mem::take(&mut state.reload_pending) {
-        "Config reloaded"
-    } else {
-        "Display hotplug detected"
-    };
-    info!("{}", reason);
     debug!(previous_serial = ?state.last_serial, new_serial = ?state.wayland.serial, heads = state.wayland.heads.len());
 
-    let config_obj =
-        match find_and_apply_profile(&mut state.wayland, &state.queue_handle, &state.config) {
-            Ok((applied, config_obj)) => {
-                if let Some(applied) = &applied {
-                    run_exec_commands(&applied.execs);
-                }
-                state.current_profile = applied.and_then(|p| p.name);
-                config_obj
+    match find_and_apply_profile(&mut state.wayland, &state.queue_handle, &state.config) {
+        Ok((applied, _)) => {
+            if let Some(applied) = &applied {
+                run_exec_commands(&applied.execs);
             }
-            Err(e @ (KanskeError::ManagerNotAvailable | KanskeError::NoSerial)) => {
-                return Err(e);
-            }
-            Err(e) => {
-                warn!("Profile apply failed: {}", e);
-                None
-            }
-        };
-    queue.roundtrip(state)?;
-    if let Some(c) = config_obj {
-        c.destroy();
+            state.current_profile = applied.and_then(|p| p.name);
+        }
+        Err(e @ (KanskeError::ManagerNotAvailable | KanskeError::NoSerial)) => {
+            return Err(e);
+        }
+        Err(e) => {
+            warn!("Profile apply failed: {}", e);
+        }
     }
+    queue.roundtrip(state)?;
     state.last_serial = state.wayland.serial;
 
     Ok(())

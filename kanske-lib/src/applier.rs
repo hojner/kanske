@@ -29,8 +29,8 @@ pub struct AppliedProfile {
 
 /// Finds a matching profile and applies its output configuration.
 /// Returns the applied profile (if one matched) and the pending configuration object. The
-/// caller must destroy the configuration object after the roundtrip that delivers
-/// `Succeeded`/`Failed`/`Cancelled`.
+/// configuration object must be destroyed once `Succeeded`/`Failed`/`Cancelled` arrives, not
+/// before: results for a destroyed object are never delivered.
 pub fn find_and_apply_profile<D>(
     state: &mut WaylandState,
     qh: &QueueHandle<D>,
@@ -75,9 +75,9 @@ where
 }
 
 /// Applies the given profile's output configuration to the currently connected heads.
-/// Returns the applied profile and the pending configuration object. The caller must
-/// destroy the configuration object after the roundtrip that delivers
-/// `Succeeded`/`Failed`/`Cancelled`.
+/// Returns the applied profile and the pending configuration object. The
+/// configuration object must be destroyed once `Succeeded`/`Failed`/`Cancelled` arrives, not
+/// before: results for a destroyed object are never delivered.
 fn apply_profile<D>(
     state: &mut WaylandState,
     qh: &QueueHandle<D>,

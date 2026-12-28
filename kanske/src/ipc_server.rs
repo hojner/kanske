@@ -22,7 +22,7 @@ use kanske_lib::{
 };
 
 use crate::exec::run_exec_commands;
-use crate::state::KanskeState;
+use crate::state::{KanskeState, PendingSwitch};
 
 /// Timeout for reading a request from / writing a response to a connected client, so a
 /// stalled or misbehaving client can't block the event loop indefinitely.
@@ -118,21 +118,19 @@ fn handle_status(state: &KanskeState) -> Response {
 
 fn handle_switch(state: &mut KanskeState, name: &str) -> Response {
     match apply_named_profile(&mut state.wayland, &state.queue_handle, &state.config, name) {
-        Ok((applied, config_obj)) => {
+        Ok((applied, configuration)) => {
             if let Some(applied) = &applied {
                 run_exec_commands(&applied.execs);
-            }
-            if let Some(c) = config_obj {
-                c.destroy();
             }
             if let Err(e) = state.connection.flush() {
                 warn!("Failed to flush switch request: {}", e);
             }
-            // The compositor will emit a new configuration serial acknowledging this
-            // switch; suppress the automatic hotplug re-match for that serial change so
-            // it doesn't immediately revert this manual switch back to whatever profile
-            // matches the (unchanged) physical heads.
-            state.manual_switch_pending = true;
+            // Lets `apply_if_changed` recognise the serial change caused by this switch, so
+            // it doesn't immediately revert it.
+            state.pending_switch = configuration.map(|configuration| PendingSwitch {
+                configuration,
+                heads: state.wayland.heads.iter().map(|h| h.head.clone()).collect(),
+            });
             let name = applied.and_then(|p| p.name).unwrap_or_default();
             state.current_profile = Some(name.clone());
             Response::Ok(format!("Switched to profile '{}'", name))
